@@ -7,6 +7,7 @@ tags:
   - CUDA
 description: SGEMM 从朴素实现到 shared memory tiling 的 CUDA 性能分析笔记。
 mathjax: true
+typora-root-url: ./Sgemm单精度矩阵乘法
 ---
 > [【CUDA】Sgemm单精度矩阵乘法（已完结~） ](https://www.bilibili.com/video/BV1DBqgY7Esf/?share_source=copy_web&vd_source=777aaa8a415b68222e598d976e64642c)
 
@@ -369,7 +370,7 @@ nchStats   --section Occupancy ./sgemm
 ```
 
 
-### Step1-Speed Of Light Throughput
+### Step1-[Speed Of Light Throughput]
 > 判断瓶颈方向,内存还是计算？
 
 ```bash
@@ -380,10 +381,7 @@ Compute (SM) Throughput           %        95.35
 
 - Compute Throughput：计算单元的忙碌程度
 - Memory Throughput ：内存系统中所有部件工作负载最大值
-- DRAM Throughput：访问显存的压力
-
-结论：GPU计算单元使用不充分，但是某一级内存系统已经接近满负荷。
-下一步：看是哪一级内存引起的，L1?L2?DRAM？
+- DRAM Throughput：访问显存的压力, 0.86%可以发现远低于硬件峰值,即这个kernerl没有充分利用DRAM带宽,因此**不应该优先优化显存带宽**
 
 ```bash
 L1/TEX Cache Throughput           %        96.00
@@ -391,25 +389,55 @@ L2 Cache Throughput               %        35.85
 DRAM Throughput                   %         0.86
 ```
 
+- L1/TEX Cache Throughput = 96%,这说明 L1/TEX 的相关吞吐非常接近峰值,可以推测:Kernel 可能给 L1/TEX 产生了大量访问请求，或者对相关处理资源施加了较高压力。
+- L2 Cache Throughput = 35.85% , 它明显低于 L1/TEX。
+
+
+
 ```txt
 SM
  ↓
 L1      96.0%
  ↓
-L2      35.9%   ← 最忙
+L2      35.9%  
  ↓
 DRAM     0.9%
 ```
 
+> 综上，NCU显示L1/TEX吞吐接近峰值，而DRAM、L2 带宽没有饱和。初步怀疑 SM 侧内存指令或 L1/TEX 访问处理存在较大压力，需要进一步分析。
 
 ### Step2-Memory Workload Analysis
 
-命中率
+> 判断内存压力来源
+
+
 ```
-L1/TEX Hit Rate                                  %        87.27
-L2 Hit Rate                                      %        98.88
+Mem Busy             71.54%
+Max Bandwidth         95.35%
+Mem Pipes Busy        95.35%
 ```
-可以发现，L2收到的请求，L2基本都可以找到，说明大量访存需求在L2这一层完成，导致L2的负载很大，而DRAM的负载很小。
+- Mem Pipes Busy = 95.35% 这个指标描述内存指令流水线的忙碌程度。说明内存指令执行资源已经承受很高的负载
+
+> 结合第 1 步的结果：
+>
+> - DRAM Throughput 很低。
+> - L2 Throughput 没有饱和。
+> - L1/TEX Throughput 很高。
+> - Mem Pipes Busy 很高。
+>
+> 可以形成第一个比较具体的假设：
+>
+> **程序可能发出了大量 Global Load/Store 指令，导致 SM 侧的内存指令流水线或 L1/TEX 处理资源接近饱和。**
+
+```
+L1/TEX Hit Rate       87.27%
+L2 Hit Rate           98.88%
+```
+
+- L1 Hit Rate = 87.27%，说明大量被统计的访问能够在 L1 命中。
+- L2 Hit Rate = 98.88%，说明到达 L2 的访问大部分能够命中。
+
+既然数据大部分能在缓存中命中，为什么 L1/TEX 和 Mem Pipes 还这么忙？是不是 kernel 发出了太多加载指令？
 
 ### Step3-kernel code Analysis
 分析代码可以得到：
@@ -433,14 +461,19 @@ sum register
 ## 问题
 对于同一个block（$16 \times 16$）的线程，如线程$(0,0)$和线程$(1,0)$，它们的$row$是相同的，线程$(0,0)$和线程$(0,1)$，它们的$col$是相同的。也就是说，一个block中的线程们会重复访问A和B的数据
 即：
+
 - 矩阵$A$的一行数据被同一行的多个线程重复使用
+
 - 矩阵$B$的一列数据被同一列的多个线程重复使用
-但我们当前的代码没有利用这个性质，只是粗鲁地进行一次又一次的访问然后在L2命中，使得L2负载很高。
-因此，瓶颈在于：***L2/request traffic bound***，warp一直在等待数据
+
+  ![image-20261122110557560](/image-20261122110557560.png)
+
+  
+
+  但我们当前的代码没有利用这个性质，只是粗鲁地进行一次又一次的访问然后在L2命中，使得L2负载很高。
 
 ## 优化方向
 > 一个从 Global Memory 加载进来的 A/B 元素，要让多个线程重复使用。
-
 
 # 01-Shared Memory Tiling
 
@@ -518,6 +551,8 @@ __global__  void  sgemm_shared(
     const int m,const int n,const int k)
 {
     __shared__ float As[TILE][TILE];
+    //从 Global Memory 加载一次数据到 Shared Memory，
+    //然后让同一个 Block 中的多个 Thread 反复使用这份数据。
     __shared__ float Bs[TILE][TILE];
     float sum = 0.f;
     int tx = threadIdx.x,ty = threadIdx.y;
@@ -889,3 +924,7 @@ Eligible warp 减少
 问题在于共享内存和寄存器之间的频繁load，导致warp中的线程处于等待状态
 
 
+
+# 02-Register Tiling
+
+> 一次搬运多次复用,提高数据的利用率,让一个线程一次搬运到register,多次计算
