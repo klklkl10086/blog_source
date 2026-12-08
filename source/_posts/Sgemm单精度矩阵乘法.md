@@ -13,6 +13,12 @@ typora-root-url: ./Sgemm单精度矩阵乘法
 
 
 
+# nsys GUI简介
+
+![image-20261208202520635](image-20261208202520635.png)
+
+![image-20261208202611367](image-20261208202611367.png)
+
 ## 问题定义
 
 > **SGEMM**（单精度矩阵乘法）是指在单精度浮点数上下进行的矩阵乘法运算。
@@ -466,7 +472,7 @@ sum register
 
 - 矩阵$B$的一列数据被同一列的多个线程重复使用
 
-  ![image-20261122110557560](/image-20261122110557560.png)
+  ![image-20261122110557560](image-20261122110557560.png)
 
   
 
@@ -928,3 +934,383 @@ Eligible warp 减少
 # 02-Register Tiling
 
 > 一次搬运多次复用,提高数据的利用率,让一个线程一次搬运到register,多次计算
+
+> CUDA 中的**合并访存（Memory Coalescing）主要发生在一个 Warp 执行 Global Memory Load/Store 指令时**。
+>
+> 现代 NVIDIA GPU 通常以 32B Sector 为单位分析Global Memory合并访问。
+
+## 4*1布局
+
+![image-20261208111824692](image-20261208111824692.png)
+
+
+
+
+
+```cpp
+//让一个thread复用shared memroy获取的数据
+
+#include <cmath>
+#include <algorithm>
+#include <cstring>
+#include <cstdlib>
+#include <stdio.h>
+#include <cuda_runtime.h>
+#include <iostream>
+#define A(i,j) a[(i)*n+(j)]
+
+void random_matrix(int m,int n,float*a)
+{
+    for(int i=0;i<m;i++)
+        for(int j=0;j<n;j++)
+#if 1
+            A(i,j) = 2.0*(float)drand48()-1.0;//drand48() 产生 [0.0, 1.0) 的随机数
+#else
+            A(i,j)=(j-i)%3;
+#endif
+}
+
+float check(int m,int n,float *a,float *b)
+{
+    float max_diff = 0.0,diff=0.0;
+    for(int i=0;i<m;i++)
+    {
+        for(int j=0;j<n;j++)
+        {
+            diff = abs(a[i*n+j]-b[i*n+j]);
+            max_diff = max(max_diff,diff);
+            if(max_diff>0.05f)
+            {
+                printf("\n error\n");
+                return max_diff;
+            }
+        }
+    }
+    return max_diff;
+}
+void cpu_sgemm(float *A_ptr,float *B_ptr, float *C_ptr,const int M, const int N ,const int K) // M*K  K*N  M*N
+{
+    //遍历结果矩阵的每一个元素
+    for(int i=0;i<M;i++)
+    {
+        for(int j=0;j<N;j++)
+        {
+            for(int idx=0;idx<K;idx++)
+            {
+                C_ptr[i*N+j]+=A_ptr[i*K+idx]*B_ptr[idx*N+j];
+            }
+        }
+    }
+    return ;
+}
+//TILE是BLOCK的2倍
+template<int TILE>
+__global__  void  sgemm_register(
+    float *A,float *B,float *C,
+    const int m,const int n,const int k)
+{
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE];
+    //计算要搬运的数据坐标
+    int tdx = threadIdx.x;
+    int tdy = threadIdx.y;
+    int thread_id = tdy*blockDim.x+tdx;
+    int threads_per_block = blockDim.y*blockDim.x;
+    int row_base = blockIdx.y*TILE;
+    int col_base = blockIdx.x*TILE;
+    //每个线程负责四条横带中的同一位置
+    const int tile_row = thread_id / TILE;
+    const int tile_col = thread_id % TILE;
+    const int row_step = threads_per_block / TILE;
+    float sum0 = 0.f;
+    float sum1 = 0.f;
+    float sum2 = 0.f;
+    float sum3 = 0.f;
+    //搬运A B 数据
+    for(int tile_idx=0;tile_idx*TILE<k;tile_idx++)
+    {
+        int k_base = tile_idx*TILE;
+        for (int idx = thread_id; idx < TILE * TILE; idx += threads_per_block) 
+        {
+            const int r = idx / TILE;
+            const int c = idx % TILE;
+
+            const int a_row = row_base + r;
+            const int a_col = k_base + c;
+            const int b_row = k_base + r;
+            const int b_col = col_base + c;
+
+            As[r][c] = a_row < m && a_col < k ? A[a_row * k + a_col] : 0.0f;
+            Bs[r][c] = b_row < k && b_col < n ? B[b_row * n + b_col] : 0.0f;
+        }
+        
+
+        //搬运完毕进行计算
+        __syncthreads();
+
+        for(int i=0;i<TILE;i++)
+        {
+            sum0 += As[tile_row][i]*Bs[i][tile_col];
+            sum1 += As[tile_row+row_step][i]*Bs[i][tile_col];
+            sum2 += As[tile_row+2*row_step][i]*Bs[i][tile_col];
+            sum3 += As[tile_row+3*row_step][i]*Bs[i][tile_col];
+        }
+        __syncthreads();
+    }
+    const int row = row_base + tile_row;
+    const int col = col_base + tile_col;
+    if(row<m&&col<n)C[row*n+col]=sum0;
+    if(row+row_step<m&&col<n)C[(row+row_step)*n+col]=sum1;
+    if(row+2*row_step<m&&col<n)C[(row+2*row_step)*n+col]=sum2;
+    if(row+3*row_step<m&&col<n)C[(row+3*row_step)*n+col]=sum3;
+}
+
+
+
+int main()
+{
+    const int m = 1000;
+    const int n = 1300;
+    const int k = 700;
+    const size_t mem_size_A  = m * k * sizeof(float);
+    const size_t mem_size_B  = k * n * sizeof(float);
+    const size_t mem_size_C  = m * n * sizeof(float);
+
+    float *matrix_A_host = (float*)malloc(mem_size_A); 
+    float *matrix_B_host = (float*)malloc(mem_size_B);
+    
+    float *matrix_C_host_gpu_calc = (float*)malloc(mem_size_C); 
+    float *matrix_C_host_cpu_calc = (float*)malloc(mem_size_C); 
+
+    //随机初始化矩阵
+    random_matrix(m,k,matrix_A_host);
+    random_matrix(k,n,matrix_B_host);
+    memset(matrix_C_host_cpu_calc,0,mem_size_C);
+    memset(matrix_C_host_gpu_calc,0,mem_size_C);
+
+    float *matrix_A_device,*matrix_B_device,*matrix_C_device;
+    cudaMalloc((void**)&matrix_A_device,mem_size_A);
+    cudaMalloc((void**)&matrix_B_device,mem_size_B);
+    cudaMalloc((void**)&matrix_C_device,mem_size_C);
+
+    cudaMemcpy(matrix_A_device,matrix_A_host,mem_size_A,cudaMemcpyHostToDevice);
+    cudaMemcpy(matrix_B_device,matrix_B_host,mem_size_B,cudaMemcpyHostToDevice);
+
+    cpu_sgemm(matrix_A_host,matrix_B_host,matrix_C_host_cpu_calc,m,n,k);
+
+    constexpr int TILE = 16;
+    constexpr int BLOCK = TILE/2; 
+    //一个线程负责四个位置的计算
+    dim3 block(BLOCK,BLOCK);
+    dim3 grid((n+TILE-1)/TILE,(m+TILE-1)/TILE);
+    sgemm_register<TILE><<<grid,block>>>(matrix_A_device,matrix_B_device,matrix_C_device,m,n,k);
+
+    cudaMemcpy(matrix_C_host_gpu_calc,matrix_C_device,mem_size_C,cudaMemcpyDeviceToHost);
+
+    float diff = check(m,n,matrix_C_host_cpu_calc,matrix_C_host_gpu_calc);
+
+    std::cout<<diff<<std::endl;
+    free(matrix_A_host);
+    free(matrix_B_host);
+    free(matrix_C_host_cpu_calc);
+    free(matrix_C_host_gpu_calc);
+
+    cudaFree(matrix_A_device);
+    cudaFree(matrix_B_device);
+    cudaFree(matrix_C_device);
+
+    return 0;
+}
+
+```
+
+### nsys分析
+
+1. CPU 进入 `cudaMemcpy` 时，GPU 还在计算 C。
+2. kernel 算完后，GPU 才开始把 C 从设备拷到主机。
+3. 拷贝完成后，CPU 才从 `cudaMemcpy` 返回。
+
+![image-20261208202841817](image-20261208202841817.png)
+
+![image-20261208202657929](image-20261208202657929.png)
+
+
+
+
+
+
+
+## 2*2布局
+
+![image-20261208111834451](image-20261208111834451.png)
+
+
+
+```cpp
+template<int TILE>
+__global__  void  sgemm_quadrants(
+    float *A,float *B,float *C,
+    const int m,const int n,const int k)
+{
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE];
+    //计算要搬运的数据坐标
+    int tdx = threadIdx.x;
+    int tdy = threadIdx.y;
+    int thread_id = tdy*blockDim.x+tdx;
+    int threads_per_block = blockDim.y*blockDim.x;
+    int row_base = blockIdx.y*TILE;
+    int col_base = blockIdx.x*TILE;
+    const int delta = TILE / 2;
+    float sum0 = 0.f;
+    float sum1 = 0.f;
+    float sum2 = 0.f;
+    float sum3 = 0.f;
+    //搬运A B 数据
+    for(int tile_idx=0;tile_idx*TILE<k;tile_idx++)
+    {
+        int k_base = tile_idx*TILE;
+        for (int idx = thread_id; idx < TILE * TILE; idx += threads_per_block) 
+        {
+            const int r = idx / TILE;
+            const int c = idx % TILE;
+
+            const int a_row = row_base + r;
+            const int a_col = k_base + c;
+            const int b_row = k_base + r;
+            const int b_col = col_base + c;
+
+            As[r][c] = a_row < m && a_col < k ? A[a_row * k + a_col] : 0.0f;
+            Bs[r][c] = b_row < k && b_col < n ? B[b_row * n + b_col] : 0.0f;
+        }
+        
+
+        //搬运完毕进行计算
+        __syncthreads();
+
+        for(int i=0;i<TILE;i++)
+        {
+            sum0 += As[tdy][i] * Bs[i][tdx];
+            sum1 += As[tdy][i] * Bs[i][tdx+delta];
+            sum2 += As[tdy+delta][i] * Bs[i][tdx];
+            sum3 += As[tdy+delta][i] * Bs[i][tdx+delta];
+        }
+        __syncthreads();
+    }
+    const int row = row_base + tdy;
+    const int col = col_base + tdx;
+    if (row < m && col < n) C[row*n+col] = sum0;
+    if (row < m && col+delta < n) C[row*n+col+delta] = sum1;
+    if (row+delta < m && col < n) C[(row+delta)*n+col] = sum2;
+    if (row+delta < m && col+delta < n) C[(row+delta)*n+col+delta] = sum3;
+}
+
+```
+
+### nsys分析
+
+
+
+![image-20261208203317400](image-20261208203317400.png)
+
+## 对比
+
+![image-20261208203510218](image-20261208203510218.png)
+
+| 指标                     | 4×1         | 2×2         |
+| ------------------------ | ----------- | ----------- |
+| GPU 执行时间             | 743.650 μs  | 739.074 μs  |
+| Grid Size                | (82, 63, 1) | (82, 63, 1) |
+| Block Size               | (8, 8, 1)   | (8, 8, 1)   |
+| Registers Per Thread     | 54          | 48          |
+| Static Shared Memory     | 2048 B      | 2048 B      |
+| Max Active Blocks Per SM | 18          | 20          |
+| Theoretical Occupancy    | 56.25%      | 62.50%      |
+| Local Memory Per Thread  | 0 B         | 0 B         |
+
+### Registers Per Thread
+
+两者都需要 4 个累加器，但是编译器分配寄存器时还要考虑：
+
+- Shared Memory 地址计算。
+- Global Memory 地址计算。
+- 循环变量和边界判断。
+- 中间操作数的生命周期。
+- 编译器的循环展开与指令优化。
+
+因此，**每个线程计算相同数量的元素，不代表最终使用相同数量的寄存器。**
+
+
+
+
+
+### Max Active Blocks Per SM
+
+这是寄存器占用带来的直接影响。
+
+**SM 内部的寄存器总量有限。一个 Block 占用的寄存器越多，一个 SM 能够同时容纳的 Block 就可能越少。**
+
+假设 GPU 的一个 SM 有 65536 个 32-bit 寄存器。
+
+Block 有：
+$$
+8\times8=64\text{ Threads}
+$$
+那么：
+
+**4×1：每个 Block 的寄存器需求**$$64\times54=3456$$ 
+
+简单估算：65536 / 3456 ≈ 18.96，因此最多容纳约 18 个 Block。
+
+**2×2：每个 Block 的寄存器需求** $$64\times48=3072$$ 
+
+简单估算可容纳 21 个，但截图显示上限为 20，**说明还受到其他硬件限制或寄存器分配粒度影响。**
+
+实际 CUDA 寄存器分配存在粒度限制，还需要考虑最大驻留 Block 数、Shared Memory 等资源，因此不能仅凭整数除法得出最终值。
+
+### Theoretical Occupancy
+
+Occupancy 的定义是：
+$$
+Occupancy=\frac{\text{SM 中活跃 Warp 数量}}{\text{SM 支持的最大活跃 Warp 数量}}
+$$
+可以看出这块 GPU 每个 SM 的最大活跃 Warp 数是 64。
+
+Block 有 64 个线程：
+$$
+64/32=2\text{ Warps/Block}
+$$
+
+
+所以：
+
+**4×1：18 个 Block**
+
+
+$$
+\frac{18\times2}{64}\times100\%=56.25\%
+$$
+**2×2：20 个 Block**
+$$
+\frac{20\times2}{64}\times100\%=62.5\% 
+$$
+
+
+
+
+![image-20261208205155697](image-20261208205155697.png)
+
+## Padding
+
+
+
+
+
+
+
+
+
+
+
+
+
