@@ -1314,3 +1314,229 @@ $$
 
 
 
+# 03-float4加快读取
+
+> **让一个线程通过一次向量化访存操作，读取或写入 4 个连续的 float，减少访存指令数量。**
+
+## float4
+
+`float4` 是 CUDA 提供的一种**内置向量数据类型（Vector Type）**，它将 4 个 `float` 组合成一个数据对象。
+
+| 属性     | float    | float4        |
+| -------- | -------- | ------------- |
+| 元素数量 | 1        | 4             |
+| 数据大小 | 4 Bytes  | 16 Bytes      |
+| 对齐要求 | 4 Bytes  | 16 Bytes      |
+| 成员访问 | 直接访问 | `.x .y .z .w` |
+
+CUDA 官方文档明确规定 `float4` 的大小和对齐要求均为 16 Bytes。
+
+
+
+## 实现
+
+```cpp
+template<int TILE>
+__global__  void  sgemm_v3_float4(
+    float *A,float *B,float *C,
+    const int m,const int n,const int k)
+{
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE];
+    
+    int thread_id = threadIdx.y*blockDim.x+threadIdx.x;
+    int threads_per_block = blockDim.y*blockDim.x;
+
+    int row_base = blockIdx.y*TILE;
+    int col_base = blockIdx.x*TILE;
+    
+    //每个线程负责计算四条横带中的同一位置
+    const int tile_row = thread_id / TILE;
+    const int tile_col = thread_id % TILE;
+    const int row_step = threads_per_block / TILE;
+    float sum0 = 0.f;
+    float sum1 = 0.f;
+    float sum2 = 0.f;
+    float sum3 = 0.f;
+    
+//****************差别********************************//
+    const int idx = thread_id*4;
+    //在一个TILE块内
+    const int r = idx/TILE;
+    const int c = idx%TILE;
+    //搬运A B 数据一次搬运4个连续的float
+    for(int tile_idx=0;tile_idx*TILE<k;tile_idx++)
+    {
+        int k_base = tile_idx*TILE;
+
+        const int a_row = row_base + r;
+        const int a_col = k_base+c;
+        const int b_row = k_base + r;
+        const int b_col = col_base + c;
+
+        float4 a = make_float4(0.f,0.f,0.f,0.f);
+        float4 b = make_float4(0.f,0.f,0.f,0.f);
+
+        if(a_row<m&&a_col+3<k){
+            a = *reinterpret_cast<const float4*>(A+a_row*k+a_col);
+            //把一个指针重新解释为指向 const float4 的指针。
+        }
+        if(b_row<k&&b_col+3<n){
+            b = *reinterpret_cast<const float4*>(B+b_row*n+b_col);
+        }
+        As[r][c]     = a.x;
+        As[r][c + 1] = a.y;
+        As[r][c + 2] = a.z;
+        As[r][c + 3] = a.w;
+
+        Bs[r][c]     = b.x;
+        Bs[r][c + 1] = b.y;
+        Bs[r][c + 2] = b.z;
+        Bs[r][c + 3] = b.w;
+
+ //************************************************//
+        //搬运完毕
+        __syncthreads();
+
+        for(int i=0;i<TILE;i++)
+        {
+            sum0 += As[tile_row][i]*Bs[i][tile_col];
+            sum1 += As[tile_row+row_step][i]*Bs[i][tile_col];
+            sum2 += As[tile_row+2*row_step][i]*Bs[i][tile_col];
+            sum3 += As[tile_row+3*row_step][i]*Bs[i][tile_col];
+        }
+        __syncthreads();
+    }
+    const int row = row_base + tile_row;
+    const int col = col_base + tile_col;
+    if(row<m&&col<n)C[row*n+col]=sum0;
+    if(row+row_step<m&&col<n)C[(row+row_step)*n+col]=sum1;
+    if(row+2*row_step<m&&col<n)C[(row+2*row_step)*n+col]=sum2;
+    if(row+3*row_step<m&&col<n)C[(row+3*row_step)*n+col]=sum3;
+}
+```
+
+
+
+### 4-way bank conflict
+
+```
+const int idx = thread_id*4;
+
+线程编号       0   1   2   3  ...  8  ... 16 ... 24
+float 偏移     0   4   8  12  ... 32  ... 64 ... 96
+bank 编号      0   4   8  12  ...  0  ...  0 ...  0
+```
+
+一个warp里面32个线程,连续的8个为一组,访问32个bank,4个不同组之间访问相同bank的不同位置,发生了4路bank conflict
+
+### 解决方式
+
+```cpp
+template<int TILE>
+__global__  void  sgemm_v3_float4(
+    float *A,float *B,float *C,
+    const int m,const int n,const int k)
+{
+     //************************************************//
+    __shared__ __align__(16) float As[TILE][TILE];
+    __shared__ __align__(16) float Bs[TILE][TILE];
+     //************************************************//
+    int thread_id = threadIdx.y*blockDim.x+threadIdx.x;
+    int threads_per_block = blockDim.y*blockDim.x;
+
+    int row_base = blockIdx.y*TILE;
+    int col_base = blockIdx.x*TILE;
+    
+    //每个线程负责计算四条横带中的同一位置
+    const int tile_row = thread_id / TILE;
+    const int tile_col = thread_id % TILE;
+    const int row_step = threads_per_block / TILE;
+    float sum0 = 0.f;
+    float sum1 = 0.f;
+    float sum2 = 0.f;
+    float sum3 = 0.f;
+
+    const int idx = thread_id*4;
+    //在一个TILE块内
+    const int r = idx/TILE;
+    const int c = idx%TILE;
+    //搬运A B 数据一次搬运4个连续的float
+    for(int tile_idx=0;tile_idx*TILE<k;tile_idx++)
+    {
+        int k_base = tile_idx*TILE;
+
+        const int a_row = row_base + r;
+        const int a_col = k_base+c;
+        const int b_row = k_base + r;
+        const int b_col = col_base + c;
+
+        float4 a = make_float4(0.f,0.f,0.f,0.f);
+        float4 b = make_float4(0.f,0.f,0.f,0.f);
+
+        if(a_row<m&&a_col+3<k){
+            a = *reinterpret_cast<const float4*>(A+a_row*k+a_col);
+            //把一个指针重新解释为指向 const float4 的指针。
+        }
+        if(b_row<k&&b_col+3<n){
+            b = *reinterpret_cast<const float4*>(B+b_row*n+b_col);
+        }
+        //合并成一条128-bit即16B写入指令。
+        //shared memory最多128B,因此一次事务最多有8个lane进行操作,
+        //正好对应bank0-31,一次事务内不会出现bank conflict
+        *reinterpret_cast<float4*>(&As[r][c]) = a;
+        *reinterpret_cast<float4*>(&Bs[r][c]) = b;
+    
+        //搬运完毕
+        __syncthreads();
+
+        for(int i=0;i<TILE;i++)
+        {
+            sum0 += As[tile_row][i]*Bs[i][tile_col];
+            sum1 += As[tile_row+row_step][i]*Bs[i][tile_col];
+            sum2 += As[tile_row+2*row_step][i]*Bs[i][tile_col];
+            sum3 += As[tile_row+3*row_step][i]*Bs[i][tile_col];
+        }
+        __syncthreads();
+    }
+    const int row = row_base + tile_row;
+    const int col = col_base + tile_col;
+    if(row<m&&col<n)C[row*n+col]=sum0;
+    if(row+row_step<m&&col<n)C[(row+row_step)*n+col]=sum1;
+    if(row+2*row_step<m&&col<n)C[(row+2*row_step)*n+col]=sum2;
+    if(row+3*row_step<m&&col<n)C[(row+3*row_step)*n+col]=sum3;
+}
+```
+
+
+
+编译器把四次写入合成一条 128-bit 指令：
+
+```
+STS.128
+```
+
+每个线程一次写入 16 字节，即 4 个连续 float。
+
+一个 Warp 总共要写：
+$$
+32\times16=512B
+$$
+**但一次 Shared Memory 事务通常最多处理 128B。**
+
+**于是，这个 Warp 的请求可以拆成四组事务，每组处理 8 个线程。**
+
+![image-20261212163046653](image-20261212163046653.png)
+
+- Lane 0 写 Bank 0、1、2、3。
+- Lane 1 写 Bank 4、5、6、7。
+- Lane 2 写 Bank 8、9、10、11。
+- ...
+- Lane 7 写 Bank 28、29、30、31。
+
+**同一组事务中，没有两个线程争抢同一个 Bank。**
+
+因此不需要额外处理 Bank Conflict。
+
+后面三组事务也一样。
+
